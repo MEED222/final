@@ -1,0 +1,5 @@
+{
+  "name": "Maroc Marchés Publics",
+  "description": "Analyseur intelligent et générateur de rapports pour les appels d'offres publics marocains, avec OCR et IA.",
+  "requestFramePermissions": []
+}
