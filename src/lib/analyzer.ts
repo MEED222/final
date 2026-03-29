@@ -26,6 +26,7 @@ export interface OfferData {
   
   // Computed fields
   errors: string[];
+  itemErrors: Record<string, string[]>;
   abnormal: string[];
   status: 'Conforme' | 'Anormalement Bas' | 'Excessif';
   ratio: number;
@@ -40,30 +41,55 @@ export function analyzeOffers(reference: ReferenceData, offers: OfferData[]): { 
   offers.forEach(offer => {
     offer.errors = [];
     offer.abnormal = [];
+    offer.itemErrors = {};
     let calculatedTotalHT = 0;
 
     offer.items.forEach(item => {
-      const refItem = reference.items.find(r => r.id === item.id || r.designation.toLowerCase() === item.designation.toLowerCase());
+      offer.itemErrors[item.id] = [];
+      const normalize = (str: string) => {
+        if (!str) return '';
+        return str
+          .normalize("NFD").replace(/[\u0300-\u036f]/g, "") // remove accents
+          .replace(/[^a-z0-9]/gi, '') // keep only letters and numbers
+          .toLowerCase();
+      };
+      
+      const refItem = reference.items.find(r => r.id === item.id || normalize(r.designation) === normalize(item.designation));
       
       if (!refItem) {
+        offer.itemErrors[item.id].push(`Ligne inconnue`);
         offer.errors.push(`Ligne inconnue: ${item.designation}`);
         return;
       }
       
-      if (item.unit && refItem.unit && item.unit.toLowerCase() !== refItem.unit.toLowerCase()) {
+      if (normalize(item.designation) !== normalize(refItem.designation)) {
+        offer.itemErrors[item.id].push(`Désignation modifiée`);
+        offer.errors.push(`Désignation modifiée sur l'article ${item.id} : "${item.designation}" au lieu de "${refItem.designation}"`);
+      }
+      
+      if (item.unit && refItem.unit && normalize(item.unit) !== normalize(refItem.unit)) {
+        offer.itemErrors[item.id].push(`Unité modifiée`);
         offer.errors.push(`Unité modifiée sur ${item.id}: ${item.unit} au lieu de ${refItem.unit}`);
       }
       
-      if (item.quantity !== refItem.quantity) {
-        offer.errors.push(`Quantité modifiée sur ${item.id}: ${item.quantity} au lieu de ${refItem.quantity}`);
+      const offerQty = Number(item.quantity) || 0;
+      const refQty = Number(refItem.quantity) || 0;
+      
+      if (Math.abs(offerQty - refQty) > 0.001) {
+        offer.itemErrors[item.id].push(`Qté modifiée`);
+        offer.errors.push(`Quantité modifiée sur ${item.id}: ${offerQty} au lieu de ${refQty}`);
       }
 
-      const expectedTotal = item.quantity * item.unitPrice;
-      if (Math.abs(expectedTotal - item.totalPrice) > 0.1) {
-        offer.errors.push(`Erreur de calcul sur ${item.id}: ${item.quantity} x ${item.unitPrice} = ${expectedTotal.toFixed(2)} (déclaré: ${item.totalPrice})`);
+      const offerUP = Number(item.unitPrice) || 0;
+      const offerTP = Number(item.totalPrice) || 0;
+      const expectedTotal = offerQty * offerUP;
+      
+      if (Math.abs(expectedTotal - offerTP) > 0.5) {
+        offer.itemErrors[item.id].push(`Erreur calcul`);
+        offer.errors.push(`Erreur de calcul sur ${item.id}: ${offerQty} x ${offerUP} = ${expectedTotal.toFixed(2)} (déclaré: ${offerTP})`);
       }
       
-      calculatedTotalHT += item.totalPrice;
+      calculatedTotalHT += offerTP;
     });
 
     // Check total TTC
@@ -107,9 +133,11 @@ export function analyzeOffers(reference: ReferenceData, offers: OfferData[]): { 
     }
   });
 
-  // 4. Determine Winner
-  const conformes = offers.filter(o => o.status === 'Conforme').sort((a, b) => a.totalTTC - b.totalTTC);
+  // 4. Determine Winner (Moins-disant)
+  // L'offre la moins-disante est celle qui est la moins chère parmi les offres conformes.
+  const conformes = offers.filter(o => o.status === 'Conforme');
   if (conformes.length > 0) {
+    conformes.sort((a, b) => a.totalTTC - b.totalTTC);
     conformes[0].isWinner = true;
   }
 

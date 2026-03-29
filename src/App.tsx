@@ -1,17 +1,18 @@
 import React, { useState, useEffect } from 'react';
-import { FileText, Upload, Settings, BarChart3, FileCheck, Download, AlertCircle, CheckCircle2, ChevronRight, Loader2, FileSpreadsheet, ShieldCheck } from 'lucide-react';
+import { FileText, Upload, Settings, BarChart3, FileCheck, Download, AlertCircle, CheckCircle2, ChevronRight, Loader2, FileSpreadsheet, ShieldCheck, Filter } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { parseFile } from './lib/parser';
-import { callGroq, buildReferencePrompt, buildOfferPrompt } from './lib/groq';
+import { callAI, AIProvider, PROVIDERS, buildReferencePrompt, buildOfferPrompt } from './lib/ai';
 import { analyzeOffers, ReferenceData, OfferData } from './lib/analyzer';
-import { generateReport } from './lib/pdfReport';
+import { generateReport, generateCompetitorReport } from './lib/pdfReport';
 import { formatCurrency, formatPercentage, cn } from './lib/utils';
 
 type Step = 'setup' | 'offers' | 'analysis' | 'results';
 
 export default function App() {
   const [currentStep, setCurrentStep] = useState<Step>('setup');
-  const [apiKey, setApiKey] = useState(() => localStorage.getItem('groq_api_key') || '');
+  const [provider, setProvider] = useState<AIProvider>(() => (localStorage.getItem('ai_provider') as AIProvider) || 'openai');
+  const [apiKey, setApiKey] = useState(() => localStorage.getItem(`${provider}_api_key`) || '');
   const [marketType, setMarketType] = useState<'travaux' | 'services'>('travaux');
   
   const [referenceData, setReferenceData] = useState<ReferenceData | null>(null);
@@ -21,11 +22,19 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [loadingMsg, setLoadingMsg] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [itemFilters, setItemFilters] = useState<Record<string, 'all' | 'normal' | 'low' | 'high'>>({});
 
   // Save API key on change
   useEffect(() => {
-    if (apiKey) localStorage.setItem('groq_api_key', apiKey);
-  }, [apiKey]);
+    if (apiKey) localStorage.setItem(`${provider}_api_key`, apiKey);
+  }, [apiKey, provider]);
+
+  // Update API key when provider changes
+  const handleProviderChange = (newProvider: AIProvider) => {
+    setProvider(newProvider);
+    localStorage.setItem('ai_provider', newProvider);
+    setApiKey(localStorage.getItem(`${newProvider}_api_key`) || '');
+  };
 
   const handleReferenceUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -41,17 +50,22 @@ export default function App() {
       setLoading(true);
       
       const text = await parseFile(file, setLoadingMsg);
-      setLoadingMsg("Analyse par l'IA Groq...");
+      setLoadingMsg(`Analyse par l'IA (${PROVIDERS.find(p => p.id === provider)?.name})...`);
       
       const prompt = buildReferencePrompt(text);
-      const data = await callGroq(apiKey, prompt, setLoadingMsg);
+      const data = await callAI(provider, apiKey, prompt, setLoadingMsg);
       
+      const items = data.items || [];
+      const calculatedHT = items.reduce((sum: number, item: any) => sum + ((Number(item.quantity) || 0) * (Number(item.unitPrice) || 0)), 0);
+      const tvaRate = data.tvaRate || 0.2;
+      const calculatedTTC = calculatedHT * (1 + tvaRate);
+
       setReferenceData({
         type: marketType,
-        items: data.items || [],
-        totalHT: data.totalHT || 0,
-        tvaRate: data.tvaRate || 0.2,
-        totalTTC: data.totalTTC || 0
+        items: items,
+        totalHT: data.totalHT || calculatedHT,
+        tvaRate: tvaRate,
+        totalTTC: data.totalTTC || calculatedTTC
       });
       
     } catch (err: any) {
@@ -84,17 +98,33 @@ export default function App() {
         
         const text = await parseFile(file, (msg) => setLoadingMsg(`[${file.name}] ${msg}`));
         const prompt = buildOfferPrompt(text);
-        const data = await callGroq(apiKey, prompt, (msg) => setLoadingMsg(`[${file.name}] ${msg}`));
+        const data = await callAI(provider, apiKey, prompt, (msg) => setLoadingMsg(`[${file.name}] ${msg}`));
         
+        const items = data.items || [];
+        const calculatedHT = items.reduce((sum: number, item: any) => sum + ((Number(item.quantity) || 0) * (Number(item.unitPrice) || 0)), 0);
+        const tvaRate = data.tvaRate || 0.2;
+        const calculatedTTC = calculatedHT * (1 + tvaRate);
+
         newOffers.push({
           ...data,
+          items: items,
+          totalHT: data.totalHT || calculatedHT,
+          tvaRate: tvaRate,
+          totalTTC: data.totalTTC || calculatedTTC,
           id: Math.random().toString(36).substring(7),
           fileName: file.name,
           errors: [],
+          itemErrors: {},
           abnormal: [],
           status: 'Conforme',
           ratio: 0
         });
+
+        // Add a small delay between files to avoid hitting the API rate limit too quickly
+        if (i < files.length - 1) {
+          setLoadingMsg(`Pause de sécurité avant le fichier suivant...`);
+          await new Promise(resolve => setTimeout(resolve, 3000));
+        }
       }
       
       setOffers(prev => [...prev, ...newOffers]);
@@ -231,15 +261,32 @@ export default function App() {
                   </h2>
                   <div className="space-y-4">
                     <div>
-                      <label className="block text-sm font-medium text-slate-700 mb-1">Clé API Groq</label>
+                      <label className="block text-sm font-medium text-slate-700 mb-1">Fournisseur d'IA</label>
+                      <select 
+                        value={provider}
+                        onChange={(e) => handleProviderChange(e.target.value as AIProvider)}
+                        className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none mb-4"
+                      >
+                        {PROVIDERS.map(p => (
+                          <option key={p.id} value={p.id}>{p.name}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-slate-700 mb-1">Clé API {PROVIDERS.find(p => p.id === provider)?.name}</label>
                       <input 
                         type="password" 
                         value={apiKey}
                         onChange={(e) => setApiKey(e.target.value)}
-                        placeholder="gsk_..."
+                        placeholder={PROVIDERS.find(p => p.id === provider)?.placeholder}
                         className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all"
                       />
-                      <p className="text-xs text-slate-500 mt-1.5">Nécessaire pour l'analyse OCR et l'extraction intelligente. Obtenez-la sur console.groq.com.</p>
+                      <p className="text-xs text-slate-500 mt-1.5">
+                        Nécessaire pour l'analyse OCR et l'extraction intelligente. Obtenez-la sur{' '}
+                        <a href={PROVIDERS.find(p => p.id === provider)?.link} target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline">
+                          ce lien
+                        </a>.
+                      </p>
                     </div>
                   </div>
                 </div>
@@ -302,6 +349,40 @@ export default function App() {
                   </div>
 
                   {referenceData && (
+                    <div className="mt-6 border border-slate-200 rounded-xl overflow-hidden">
+                      <div className="bg-slate-50 px-4 py-3 border-b border-slate-200 font-semibold text-slate-700">
+                        Détail du Bordereau Estimatif
+                      </div>
+                      <div className="overflow-x-auto max-h-96">
+                        <table className="w-full text-left text-sm">
+                          <thead className="bg-slate-100 sticky top-0 shadow-sm">
+                            <tr>
+                              <th className="py-2 px-4 font-medium text-slate-600">N°</th>
+                              <th className="py-2 px-4 font-medium text-slate-600">Désignation</th>
+                              <th className="py-2 px-4 font-medium text-slate-600">Unité</th>
+                              <th className="py-2 px-4 font-medium text-slate-600 text-right">Qté</th>
+                              <th className="py-2 px-4 font-medium text-slate-600 text-right">Prix Unitaire</th>
+                              <th className="py-2 px-4 font-medium text-slate-600 text-right">Prix Total</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {referenceData.items.map((item, i) => (
+                              <tr key={i} className="hover:bg-slate-50">
+                                <td className="py-2 px-4">{item.id}</td>
+                                <td className="py-2 px-4">{item.designation}</td>
+                                <td className="py-2 px-4">{item.unit}</td>
+                                <td className="py-2 px-4 text-right">{item.quantity}</td>
+                                <td className="py-2 px-4 text-right">{formatCurrency(item.unitPrice)}</td>
+                                <td className="py-2 px-4 text-right font-medium">{formatCurrency(item.totalPrice)}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
+                  {referenceData && (
                     <div className="mt-6 flex justify-end">
                       <button 
                         onClick={() => setCurrentStep('offers')}
@@ -344,19 +425,56 @@ export default function App() {
                   </div>
 
                   {offers.length > 0 && (
-                    <div className="space-y-3">
+                    <div className="space-y-6">
                       {offers.map((offer) => (
-                        <div key={offer.id} className="flex items-center justify-between p-4 bg-slate-50 border border-slate-200 rounded-xl">
-                          <div>
-                            <h4 className="font-semibold text-slate-800">{offer.competitorName}</h4>
-                            <p className="text-xs text-slate-500">{offer.fileName} • {formatCurrency(offer.totalTTC)} TTC</p>
+                        <div key={offer.id} className="bg-white border border-slate-200 rounded-xl overflow-hidden shadow-sm">
+                          <div className="flex items-center justify-between p-4 bg-slate-50 border-b border-slate-200">
+                            <div>
+                              <h4 className="font-semibold text-slate-800 text-lg">{offer.competitorName}</h4>
+                              <div className="text-xs text-slate-500 flex flex-wrap items-center gap-2 mt-1">
+                                <span>{offer.fileName}</span>
+                                <span>•</span>
+                                <span>Total TTC: <span className="font-bold text-slate-700">{formatCurrency(offer.totalTTC)}</span></span>
+                                {referenceData && (
+                                  <span className={cn(
+                                    "px-2 py-0.5 rounded font-medium",
+                                    offer.totalTTC > referenceData.totalTTC ? "bg-red-100 text-red-700" : "bg-emerald-100 text-emerald-700"
+                                  )}>
+                                    Écart: {formatCurrency(offer.totalTTC - referenceData.totalTTC)} ({formatPercentage((offer.totalTTC - referenceData.totalTTC) / referenceData.totalTTC)})
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <button 
+                              onClick={() => removeOffer(offer.id)}
+                              className="text-slate-400 hover:text-red-500 transition-colors p-2"
+                              title="Supprimer cette offre"
+                            >
+                              ×
+                            </button>
                           </div>
-                          <button 
-                            onClick={() => removeOffer(offer.id)}
-                            className="text-slate-400 hover:text-red-500 transition-colors p-2"
-                          >
-                            ×
-                          </button>
+                          <div className="overflow-x-auto max-h-64">
+                            <table className="w-full text-left text-sm">
+                              <thead className="bg-slate-100 sticky top-0 shadow-sm">
+                                <tr>
+                                  <th className="py-2 px-4 font-medium text-slate-600">N°</th>
+                                  <th className="py-2 px-4 font-medium text-slate-600">Désignation</th>
+                                  <th className="py-2 px-4 font-medium text-slate-600 text-right">Prix Unitaire</th>
+                                  <th className="py-2 px-4 font-medium text-slate-600 text-right">Prix Total</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100">
+                                {offer.items.map((item, i) => (
+                                  <tr key={i} className="hover:bg-slate-50">
+                                    <td className="py-2 px-4">{item.id}</td>
+                                    <td className="py-2 px-4">{item.designation}</td>
+                                    <td className="py-2 px-4 text-right">{formatCurrency(item.unitPrice)}</td>
+                                    <td className="py-2 px-4 text-right font-medium">{formatCurrency(item.totalPrice)}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -427,7 +545,143 @@ export default function App() {
                         ) : (
                           <div className="bg-emerald-50 rounded-lg p-3 border border-emerald-100 flex items-center gap-2 text-emerald-700 text-sm font-medium">
                             <CheckCircle2 className="w-4 h-4" />
-                            Aucune erreur de calcul détectée.
+                            Aucune erreur détectée (calculs, quantités, unités, désignations conformes).
+                          </div>
+                        )}
+
+                        {/* Detailed Analysis Table */}
+                        {referenceData && (
+                          <div className="mt-4">
+                            <div className="flex items-center justify-between mb-4">
+                              <div className="flex items-center gap-2">
+                                <Filter className="w-4 h-4 text-slate-500" />
+                                <select
+                                  value={itemFilters[offer.id] || 'all'}
+                                  onChange={(e) => setItemFilters({...itemFilters, [offer.id]: e.target.value as any})}
+                                  className="text-sm border-slate-200 rounded-lg py-1.5 pl-3 pr-8 focus:ring-2 focus:ring-blue-500 outline-none bg-slate-50"
+                                >
+                                  <option value="all">Tous les articles</option>
+                                  <option value="normal">Articles normaux</option>
+                                  <option value="low">Anormalement bas</option>
+                                  <option value="high">Excessifs</option>
+                                </select>
+                              </div>
+                              <button
+                                onClick={() => generateCompetitorReport(referenceData, offer, marketType)}
+                                className="flex items-center gap-2 px-3 py-1.5 bg-white border border-slate-200 text-slate-700 rounded-lg hover:bg-slate-50 text-sm font-medium transition-colors shadow-sm"
+                              >
+                                <Download className="w-4 h-4" />
+                                Imprimer l'analyse
+                              </button>
+                            </div>
+                            
+                            <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                              <table className="w-full text-left text-sm">
+                                <thead className="bg-slate-50 border-b border-slate-200">
+                                  <tr>
+                                    <th className="py-3 px-4 font-medium text-slate-600">N°</th>
+                                    <th className="py-3 px-4 font-medium text-slate-600">Désignation</th>
+                                    <th className="py-3 px-4 font-medium text-slate-600">Unité</th>
+                                    <th className="py-3 px-4 font-medium text-slate-600 text-right">Quantité</th>
+                                    <th className="py-3 px-4 font-medium text-slate-600 text-right">Prix Unitaire Réf</th>
+                                    <th className="py-3 px-4 font-medium text-slate-600 text-right">Prix Unitaire Offre</th>
+                                    <th className="py-3 px-4 font-medium text-slate-600 text-right">Prix Total Offre</th>
+                                    <th className="py-3 px-4 font-medium text-slate-600 text-right">Écart</th>
+                                    <th className="py-3 px-4 font-medium text-slate-600 text-center">Statut</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                  {referenceData.items.filter(refItem => {
+                                    const currentFilter = itemFilters[offer.id] || 'all';
+                                    if (currentFilter === 'all') return true;
+                                    
+                                    const offerItem = offer.items.find(i => i.id === refItem.id || (i.designation && refItem.designation && i.designation.toLowerCase() === refItem.designation.toLowerCase()));
+                                    if (!offerItem) return currentFilter === 'normal'; // Missing items show up in normal or all
+                                    
+                                    const refTotal = (Number(refItem.quantity) || 0) * (Number(refItem.unitPrice) || 0);
+                                    if (refTotal === 0) return true;
+                                    
+                                    const ecartPct = ((Number(offerItem.totalPrice) || 0) - refTotal) / refTotal;
+                                    const isTravaux = marketType === 'travaux';
+                                    const lowThreshold = isTravaux ? -0.20 : -0.25;
+                                    
+                                    if (currentFilter === 'high') return ecartPct > 0.20;
+                                    if (currentFilter === 'low') return ecartPct < lowThreshold;
+                                    if (currentFilter === 'normal') return ecartPct >= lowThreshold && ecartPct <= 0.20;
+                                    
+                                    return true;
+                                  }).map(refItem => {
+                                    const offerItem = offer.items.find(i => i.id === refItem.id || (i.designation && refItem.designation && i.designation.toLowerCase() === refItem.designation.toLowerCase()));
+                                    const errors = offerItem ? offer.itemErrors[offerItem.id] : ['Manquant'];
+                                    const hasError = errors && errors.length > 0;
+                                    
+                                    const refTotal = (Number(refItem.quantity) || 0) * (Number(refItem.unitPrice) || 0);
+                                    let ecartPct = 0;
+                                    let ecartFormatted = '-';
+                                    let itemStatus = '-';
+                                    let statusColor = 'text-slate-500';
+                                    let statusBg = 'bg-slate-100';
+
+                                    if (offerItem && refTotal > 0) {
+                                      ecartPct = ((Number(offerItem.totalPrice) || 0) - refTotal) / refTotal;
+                                      ecartFormatted = formatPercentage(ecartPct);
+                                      
+                                      const isTravaux = marketType === 'travaux';
+                                      const lowThreshold = isTravaux ? -0.20 : -0.25;
+                                      
+                                      if (ecartPct > 0.20) {
+                                        itemStatus = 'Excessif';
+                                        statusColor = 'text-red-700';
+                                        statusBg = 'bg-red-100';
+                                      } else if (ecartPct < lowThreshold) {
+                                        itemStatus = 'Anormalement bas';
+                                        statusColor = 'text-amber-700';
+                                        statusBg = 'bg-amber-100';
+                                      } else {
+                                        itemStatus = 'Normal';
+                                        statusColor = 'text-emerald-700';
+                                        statusBg = 'bg-emerald-100';
+                                      }
+                                    }
+
+                                    return (
+                                      <tr key={refItem.id} className={hasError ? "bg-red-50/50" : "hover:bg-slate-50 transition-colors"}>
+                                        <td className="py-3 px-4">{refItem.id}</td>
+                                        <td className="py-3 px-4 truncate max-w-[250px]" title={refItem.designation}>{refItem.designation}</td>
+                                        <td className="py-3 px-4 text-slate-500">{refItem.unit || '-'}</td>
+                                        <td className="py-3 px-4 text-right">{refItem.quantity}</td>
+                                        <td className="py-3 px-4 text-right text-slate-500">{formatCurrency(refItem.unitPrice)}</td>
+                                        <td className="py-3 px-4 text-right font-medium">{offerItem ? formatCurrency(offerItem.unitPrice) : '-'}</td>
+                                        <td className="py-3 px-4 text-right font-medium text-slate-900">{offerItem ? formatCurrency(offerItem.totalPrice) : '-'}</td>
+                                        <td className="py-3 px-4 text-right font-medium">
+                                          {offerItem && (
+                                            <span className={ecartPct > 0 ? 'text-red-600' : ecartPct < 0 ? 'text-emerald-600' : 'text-slate-600'}>
+                                              {ecartPct > 0 ? '+' : ''}{ecartFormatted}
+                                            </span>
+                                          )}
+                                        </td>
+                                        <td className="py-3 px-4 text-center">
+                                          <div className="flex flex-col items-center gap-1.5">
+                                            {offerItem && (
+                                              <span className={cn("text-[10px] px-2 py-0.5 rounded-full font-bold uppercase tracking-wider", statusBg, statusColor)}>
+                                                {itemStatus}
+                                              </span>
+                                            )}
+                                            {hasError ? (
+                                              <span className="inline-flex items-center justify-center gap-1 text-red-600 font-bold text-xs bg-red-100 px-2 py-1 rounded" title={errors.join(', ')}>
+                                                ❌ {errors[0]}
+                                              </span>
+                                            ) : (
+                                              <span className="text-emerald-600 text-xs">✅</span>
+                                            )}
+                                          </div>
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
                           </div>
                         )}
                       </div>
@@ -462,14 +716,17 @@ export default function App() {
                   <div className="bg-gradient-to-br from-emerald-500 to-emerald-700 p-1 rounded-2xl shadow-lg">
                     <div className="bg-white p-6 rounded-[14px] h-full">
                       <div className="flex items-center gap-2 text-emerald-600 font-bold uppercase tracking-wider text-sm mb-2">
-                        <span>🏆</span> Attributaire Pressenti (Moins-disant conforme)
+                        <span>🏆</span> Attributaire Pressenti (Moins-disant)
                       </div>
                       <h2 className="text-2xl font-bold text-slate-900 mb-1">
                         {offers.find(o => o.isWinner)?.competitorName}
                       </h2>
-                      <p className="text-slate-600 font-medium">
+                      <p className="text-slate-600 font-medium mb-3">
                         Montant de l'offre : <span className="text-slate-900 font-bold">{formatCurrency(offers.find(o => o.isWinner)?.totalTTC || 0)}</span>
                       </p>
+                      <div className="inline-flex items-center gap-2 px-3 py-1.5 bg-emerald-50 text-emerald-700 rounded-lg text-sm font-medium border border-emerald-100">
+                        Offre conforme la moins disante
+                      </div>
                     </div>
                   </div>
                 ) : (
@@ -569,27 +826,6 @@ export default function App() {
               ) : (
                 <p className="text-sm text-slate-500 italic">Veuillez configurer le bordereau de référence à l'étape 1.</p>
               )}
-            </div>
-
-            <div className="bg-slate-800 text-slate-100 p-5 rounded-2xl shadow-sm">
-              <h3 className="font-semibold text-white mb-3 text-sm uppercase tracking-wider flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-blue-400" />
-                Réglementation
-              </h3>
-              <ul className="space-y-3 text-sm text-slate-300">
-                <li className="flex items-start gap-2">
-                  <span className="text-blue-400 mt-0.5">•</span>
-                  Vérification arithmétique ligne par ligne (Qté × PU).
-                </li>
-                <li className="flex items-start gap-2">
-                  <span className="text-blue-400 mt-0.5">•</span>
-                  Détection des offres anormalement basses ou excessives.
-                </li>
-                <li className="flex items-start gap-2">
-                  <span className="text-blue-400 mt-0.5">•</span>
-                  Calcul du prix de référence P = (Estimation + Moyenne retenue) / 2.
-                </li>
-              </ul>
             </div>
           </div>
 

@@ -25,8 +25,13 @@ async function parseExcel(file: File): Promise<string> {
     reader.onload = (e) => {
       try {
         const wb = XLSX.read(e.target?.result, { type: 'binary' });
-        const sheet = wb.Sheets[wb.SheetNames[0]];
-        resolve(XLSX.utils.sheet_to_csv(sheet));
+        let fullCsv = '';
+        for (const sheetName of wb.SheetNames) {
+          const sheet = wb.Sheets[sheetName];
+          fullCsv += `\n--- Feuille: ${sheetName} ---\n`;
+          fullCsv += XLSX.utils.sheet_to_csv(sheet);
+        }
+        resolve(fullCsv);
       } catch (err) {
         reject(new Error('Erreur lors de la lecture du fichier Excel.'));
       }
@@ -48,9 +53,9 @@ async function parsePDF(file: File, onProgress?: (msg: string) => void): Promise
     fullText += pageText + '\n';
   }
 
-  // If text is too short, it might be a scanned PDF. Trigger OCR.
-  if (fullText.trim().length < 100) {
-    onProgress?.("Texte insuffisant. Démarrage de l'OCR (Scan)...");
+  // If text is too short on average per page, it might be a scanned PDF. Trigger OCR.
+  if (fullText.trim().length < pdf.numPages * 100) {
+    onProgress?.("Texte insuffisant ou document scanné. Démarrage de l'OCR (Scan)...");
     fullText = await performOCR(pdf, onProgress);
   }
 

@@ -6,17 +6,19 @@ export function cn(...inputs: ClassValue[]) {
 }
 
 export function formatCurrency(value: number) {
-  return new Intl.NumberFormat('fr-MA', {
+  // Using fr-FR to ensure space as thousands separator and comma as decimal separator
+  return new Intl.NumberFormat('fr-FR', {
     style: 'currency',
     currency: 'MAD',
-    minimumFractionDigits: 2
-  }).format(value)
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2
+  }).format(value);
 }
 
 export function formatPercentage(value: number) {
-  return new Intl.NumberFormat('fr-MA', {
+  return new Intl.NumberFormat('fr-FR', {
     style: 'percent',
     minimumFractionDigits: 2,
     maximumFractionDigits: 2
-  }).format(value)
+  }).format(value);
 }
